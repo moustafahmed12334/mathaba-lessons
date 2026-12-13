@@ -344,11 +344,133 @@ def write_report(rep, total, out, cfg):
         f.write('\n'.join(L) + '\n')
 
 
+# ---------------------------------------------------------------- روابط الأرشيف (archive.org)
+# كل ملف في مجلد archive/ (أو في الجذر باسم archive_<أي اسم>.json) يخصّ شيخًا: {"sheikh": "الاسم", "series": [{"id": "<قائمة يوتيوب>", "lessons": [{"id", "title", "duration",
+#   "video", "audio", "video_height", "video_mb", "audio_kbps", "audio_mb"}]}]}. بعد بناء الفهرس من يوتيوب نضيف video/audio للدروس المطابقة
+# (بالشيخ + السلسلة + رقم الفيديو، ثم برقم الفيديو عند الشيخ، ثم بالعنوان + المدة)، ونحذف yt منها لأن الملف هو المصدر. ما لم يُطابَق يبقى على يوتيوب.
+# أي خلل هنا لا يُفشل البناء: يُكتب تنبيه ويُكمل بدون الأرشيف.
+ARCHIVE_DIR = os.path.join(HERE, 'archive')
+ARCHIVE_ROOT = HERE
+ARCHIVE_DROP_YT = True
+
+
+def _anorm(t):
+    import unicodedata
+    t = unicodedata.normalize('NFKC', t or '')
+    t = re.sub(r'^\s*\d+\s*[-–.)]\s*', '', t)
+    t = re.sub(r'[ً-ٰٟـ]', '', t)
+    return re.sub(r'\s+', ' ', t).strip().lower()
+
+
+def _aurl_bad(u):
+    try:
+        p = urllib.parse.urlparse(u)
+    except Exception:
+        return 'رابط غير صالح'
+    if p.scheme != 'https' or not p.netloc:
+        return 'ليس https'
+    if p.fragment or p.query:
+        return 'فيه # أو ? غير مرمّزة'
+    if re.search(r'\s', u):
+        return 'فيه مسافة غير مرمّزة'
+    if re.search(r'%(?![0-9A-Fa-f]{2})', u):
+        return 'فيه % غير مرمّزة'
+    return ''
+
+
+def _aentry(url, q, mb):
+    if isinstance(mb, (int, float)) and mb > 0:
+        return {str(q): {'url': url, 'size': int(round(mb * 1048576))}}
+    return {str(q): url}
+
+
+def _anear(x, ladder):
+    return min(ladder, key=lambda s: (abs(s - x), -s))
+
+
+def apply_archive(out):
+    """يضيف video/audio من archive/*.json إلى out (في مكانه) ويعيد أسطر تقرير."""
+    rep = []
+    files = []                                     # (المسار الكامل، الاسم)
+    if os.path.isdir(ARCHIVE_DIR):
+        files += [(os.path.join(ARCHIVE_DIR, f), f) for f in sorted(os.listdir(ARCHIVE_DIR)) if f.lower().endswith('.json') and not f.startswith('_')]
+    files += [(os.path.join(ARCHIVE_ROOT, f), f) for f in sorted(os.listdir(ARCHIVE_ROOT)) if f.lower().startswith('archive_') and f.lower().endswith('.json')]
+    if not files:
+        return rep
+    rows = []                                      # (اسم الشيخ المطبَّع، معرّف الشيخ، رقم السلسلة، الدرس)
+    for sec in out['sections']:
+        for sh in sec['shaykhs']:
+            for se in sh.get('series') or []:
+                for l in se.get('lessons') or []:
+                    rows.append((_anorm(sh['name']), sh['id'], se.get('id'), l))
+            for l in sh.get('lectures') or []:
+                rows.append((_anorm(sh['name']), sh['id'], 'solo', l))
+    VQ, AQ = (240, 360, 480, 720, 1080), (48, 64, 96, 128, 192)
+    touched = set()
+    for path, fn in files:
+        try:
+            with open(path, encoding='utf8') as f:
+                src = json.load(f)
+        except Exception as e:
+            rep.append('%s: تعذّرت القراءة (%s) فلم يُستعمل' % (fn, e))
+            continue
+        key = _anorm(src.get('sheikh'))
+        mine = [r for r in rows if r[0] == key or (src.get('sheikh_id') and r[1] == src['sheikh_id'])]
+        if not mine:
+            rep.append('%s: لا يوجد شيخ باسم «%s» في الفهرس' % (fn, src.get('sheikh')))
+            continue
+        n_in = n_hit = 0
+        miss = []
+        for s in src.get('series') or []:
+            ls = s.get('lessons') or []
+            if s.get('count') and s['count'] != len(ls):
+                rep.append('%s: سلسلة «%s» عدّادها %s وفي الملف %d' % (fn, s.get('title', ''), s['count'], len(ls)))
+            for l in ls:
+                n_in += 1
+                v, au, lid = l.get('video'), l.get('audio'), l.get('id')
+                if not (v or au):
+                    continue
+                bad = [k + ' ' + _aurl_bad(u) for k, u in (('video', v), ('audio', au)) if u and _aurl_bad(u)]
+                if bad:
+                    rep.append('%s: %s — %s (تُجاهل)' % (fn, lid, '، '.join(bad)))
+                    continue
+                tg = [r for r in mine if r[2] == s.get('id') and r[3].get('id') == lid] or [r for r in mine if r[3].get('id') == lid]
+                if not tg:
+                    cand = [r for r in mine if _anorm(r[3].get('title')) == _anorm(l.get('title')) and abs((r[3].get('duration') or 0) - (l.get('duration') or 0)) <= 2]
+                    if cand and len({r[3].get('id') for r in cand}) == 1:
+                        tg = cand
+                if not tg:
+                    miss.append(lid)
+                    continue
+                n_hit += 1
+                for r in tg:
+                    d = r[3]
+                    if v:
+                        h = l.get('video_height')
+                        d['video'] = _aentry(v, _anear(h, VQ) if isinstance(h, (int, float)) and h > 0 else 1080, l.get('video_mb'))
+                    if au:
+                        kb = l.get('audio_kbps')
+                        d['audio'] = _aentry(au, _anear(kb, AQ) if isinstance(kb, (int, float)) and kb > 0 else 64, l.get('audio_mb'))
+                    if ARCHIVE_DROP_YT and (v or au):
+                        d.pop('yt', None)
+                    touched.add(id(d))
+        rep.append('%s (%s): %d من %d درسًا طُوبقت%s' % (fn, src.get('sheikh'), n_hit, n_in, ('، وبلا مطابقة: ' + '، '.join(miss[:20]) + (' …' if len(miss) > 20 else '')) if miss else ''))
+    rep.append('إجمالي صفوف الفهرس التي صارت من الأرشيف: %d' % len(touched))
+    return rep
+
+
 def main():
     if not KEY:
         raise Fail('السر YT_API_KEY غير مضبوط. أضفه من Settings ← Secrets and variables ← Actions.')
     cfg = load_cfg()
     out, rep, total = build(cfg)
+    arch = []
+    try:
+        arch = apply_archive(out)
+        for x in arch:
+            log('أرشيف: ' + x)
+    except Exception as e:                       # الأرشيف إضافة: لا يُفشل البناء
+        log('تنبيه: تعذّر دمج روابط الأرشيف (%s)، يُكمل البناء بدونها' % e)
     repo = os.environ.get('GITHUB_REPOSITORY', '')
     if '/' in repo and os.path.exists(os.path.join(HERE, 'player.html')):      # صفحة المشغّل المستضافة (GitHub Pages) لتفادي خطأ يوتيوب 153
         o, r = repo.split('/', 1)
@@ -361,6 +483,9 @@ def main():
         f.write(data)
     os.replace(tmp, OUT)
     write_report(rep, total, out, cfg)
+    if arch:
+        with open(REP, 'a', encoding='utf8') as f:
+            f.write('\n## روابط الأرشيف\n\n' + '\n'.join('- ' + x for x in arch) + '\n')
     log('تم: %d درسًا في %d قسمًا (%d طلب إلى يوتيوب، حجم الملف %d كيلوبايت)' % (total, len(out['sections']), CALLS['n'], len(data.encode('utf8')) // 1024))
 
 
